@@ -6,6 +6,8 @@ import { pathToFileURL } from "node:url";
 
 const app = express();
 const calculationVersion = 'venn-api-v2';
+const supabaseUrl = 'https://vysfvmoqfuudxtqfhzbe.supabase.co';
+const supabasePublishableKey = 'sb_publishable_cH1G63HnhYm3lGUSOzA9sg_LEeHxjAF';
 
 app.get('/health', (_req, res) => {
   res.json({ status: 'ok', calculationVersion });
@@ -24,12 +26,14 @@ app.use(
   }),
 );
 
-app.use(express.json());
-
 app.use((req, res, next) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
   next();
 });
+
+app.use(express.json({ limit: '4kb' }));
 
 app.use('/hexagrams', express.static('public/hexagrams'));
 
@@ -91,7 +95,49 @@ function parseBirthTime(value) {
   return { hour, minute };
 }
 
-app.post("/human-design", (req, res) => {
+app.options('/human-design', (_req, res) => res.sendStatus(204));
+
+async function requireAuthenticatedUser(req, res, next) {
+  const match = /^Bearer\s+([^\s]+)$/i.exec(req.get('Authorization') || '');
+  if (!match) return res.status(401).json({ error: 'Sign in required' });
+
+  const headers = {
+    apikey: supabasePublishableKey,
+    Authorization: `Bearer ${match[1]}`,
+  };
+  try {
+    const userResponse = await fetch(`${supabaseUrl}/auth/v1/user`, {
+      headers,
+      signal: AbortSignal.timeout(8000),
+    });
+    if (userResponse.status === 401 || userResponse.status === 403) {
+      return res.status(401).json({ error: 'Invalid session' });
+    }
+    if (!userResponse.ok) throw new Error('Authentication service unavailable');
+    const user = await userResponse.json();
+    if (!user?.id) return res.status(401).json({ error: 'Invalid session' });
+
+    const limitResponse = await fetch(
+      `${supabaseUrl}/rest/v1/rpc/venn_human_design_rate_limit`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/json' },
+        body: '{}',
+        signal: AbortSignal.timeout(8000),
+      },
+    );
+    if (!limitResponse.ok) throw new Error('Rate limit service unavailable');
+    if (await limitResponse.json() !== true) {
+      return res.status(429).json({ error: 'Calculation limit reached' });
+    }
+    next();
+  } catch (error) {
+    console.error('Human Design authorization failed:', error);
+    res.status(503).json({ error: 'Calculation temporarily unavailable' });
+  }
+}
+
+app.post("/human-design", requireAuthenticatedUser, (req, res) => {
   try {
     const {
       birthDate,
@@ -121,7 +167,8 @@ app.post("/human-design", (req, res) => {
       const lat = Number(latitude);
       const lng = Number(longitude);
 
-      if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) ||
+          lat < -90 || lat > 90 || lng < -180 || lng > 180) {
         throw new Error("Invalid latitude or longitude");
       }
 
@@ -206,3 +253,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     console.log(`Venn NatalEngine API running on port ${PORT}`);
   });
 }
+
